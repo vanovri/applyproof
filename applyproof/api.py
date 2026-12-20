@@ -53,16 +53,51 @@ def _is_valid_content_length(header_value: str) -> bool:
     )
 
 
+def _apply_security_headers(response: Response, path: str) -> Response:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def _request_too_large_response(path: str) -> Response:
+    response = JSONResponse({"detail": "Request exceeds 6 MB."}, status_code=413)
+    return _apply_security_headers(response, path)
+
+
+async def _read_capped_body(request: Request) -> bytes | None:
+    """Return the streamed body, or None once it exceeds MAX_REQUEST_BYTES."""
+    received = 0
+    chunks: list[bytes] = []
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > MAX_REQUEST_BYTES:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.middleware("http")
 async def size_limit(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],
 ) -> Response:
+    path = request.url.path
     length = request.headers.get("content-length")
     if length and not _is_valid_content_length(length):
         logger.warning("Rejected request with invalid or oversized Content-Length: %r", length)
-        return JSONResponse({"detail": "Request exceeds 6 MB."}, status_code=413)
-    return await call_next(request)
+        return _request_too_large_response(path)
+    if length is None:
+        # Chunked bodies carry no length header, so cap them while they stream in.
+        body = await _read_capped_body(request)
+        if body is None:
+            logger.warning("Rejected chunked request body over %d bytes.", MAX_REQUEST_BYTES)
+            return _request_too_large_response(path)
+        # BaseHTTPMiddleware replays this cached body downstream; the raw stream is spent.
+        request._body = body  # type: ignore[attr-defined]
+    return _apply_security_headers(await call_next(request), path)
 
 
 @app.get("/api/health")
@@ -130,7 +165,7 @@ def _extract_pdf_page_counts(data: bytes) -> list[int]:
     except ValueError as exc:
         logger.warning("PDF rejected by inspection policy: %s", exc)
         raise HTTPException(status_code=422, detail=PDF_ERROR_DETAIL) from exc
-    except (PdfReadError, PyPdfError, DependencyError, zlib.error, EOFError) as exc:
+    except (PdfReadError, PyPdfError, DependencyError, zlib.error, EOFError, RecursionError) as exc:
         logger.warning("PDF parsing failed: %s", exc)
         raise HTTPException(status_code=422, detail=PDF_ERROR_DETAIL) from exc
 

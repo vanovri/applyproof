@@ -134,6 +134,49 @@ def test_api_malformed_json_and_audit_unverified_fact_errors(
         assert "missing or unverified" in bad_audit.json()["detail"]
 
 
+def test_size_limit_middleware_rejects_oversized_chunked_body() -> None:
+    oversized_chunks = [b"0" * 1_000_000 for _ in range(7)]
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/assess",
+            content=iter(oversized_chunks),
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 413
+        assert resp.json() == {"detail": "Request exceeds 6 MB."}
+
+
+def test_chunked_body_without_content_length_reaches_the_route(
+    demo_case: dict[str, Any],
+) -> None:
+    payload = json.dumps(demo_case).encode("utf-8")
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/assess",
+            content=iter([payload]),
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 200
+        assert set(resp.json()) == {
+            "requirements",
+            "location",
+            "unresolved_requirements",
+            "evidence_digest",
+            "review_status",
+        }
+
+
+def test_pdf_recursion_error_is_reported_as_422(monkeypatch: pytest.MonkeyPatch) -> None:
+    def deep_reader(stream: BytesIO) -> PdfReader:
+        raise RecursionError("object nesting too deep")
+
+    monkeypatch.setattr(api_module, "PdfReader", deep_reader)
+    with pytest.raises(HTTPException) as exc:
+        inspect_pdf(b"%PDF-1.7\n")
+    assert exc.value.status_code == 422
+    assert exc.value.detail == "Cannot inspect PDF. Use an unencrypted, valid PDF with at most 20 pages."
+
+
 def test_pdf_check_oversized_upload_returns_413() -> None:
     oversized = b"%PDF-1.7\n" + (b"0" * 5_000_000)
     assert len(oversized) > 5_000_000
@@ -256,3 +299,53 @@ def test_pdf_check_does_not_block_async_event_loop(monkeypatch: pytest.MonkeyPat
     assert health_code == 200
     assert pdf_code == 200
     assert elapsed < 0.5
+
+def test_api_responses_include_defensive_security_headers() -> None:
+    with TestClient(app) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.headers["x-content-type-options"] == "nosniff"
+        assert health.headers["x-frame-options"] == "DENY"
+        assert health.headers["referrer-policy"] == "no-referrer"
+        assert health.headers["cache-control"] == "no-store"
+
+        oversized = client.get("/api/health", headers={"content-length": "6000001"})
+        assert oversized.status_code == 413
+        assert oversized.headers["x-content-type-options"] == "nosniff"
+        assert oversized.headers["x-frame-options"] == "DENY"
+        assert oversized.headers["referrer-policy"] == "no-referrer"
+        assert oversized.headers["cache-control"] == "no-store"
+
+
+def test_chunked_multipart_pdf_upload_is_checked_and_capped() -> None:
+    boundary = "applyproof-chunk-boundary"
+    pdf_bytes = make_pdf_bytes(["A" * 60])
+    multipart_body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="cv.pdf"\r\n'
+        f"Content-Type: application/pdf\r\n\r\n"
+    ).encode("ascii") + pdf_bytes + f"\r\n--{boundary}--\r\n".encode("ascii")
+
+    split = len(multipart_body) // 2
+    with TestClient(app) as client:
+        ok_resp = client.post(
+            "/api/pdf-check",
+            content=iter([multipart_body[:split], multipart_body[split:]]),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["status"] == "text_layer_found"
+        assert ok_resp.headers["x-content-type-options"] == "nosniff"
+        assert ok_resp.headers["cache-control"] == "no-store"
+
+        oversized_chunks = [b"0" * 1_000_000 for _ in range(7)]
+        too_big = client.post(
+            "/api/pdf-check",
+            content=iter(oversized_chunks),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert too_big.status_code == 413
+        assert too_big.json() == {"detail": "Request exceeds 6 MB."}
+        assert too_big.headers["x-content-type-options"] == "nosniff"
+        assert too_big.headers["x-frame-options"] == "DENY"
+        assert too_big.headers["cache-control"] == "no-store"
