@@ -146,6 +146,26 @@ def test_size_limit_middleware_rejects_oversized_chunked_body() -> None:
         assert resp.json() == {"detail": "Request exceeds 6 MB."}
 
 
+def test_size_limit_middleware_caps_chunked_body_even_with_small_content_length() -> None:
+    oversized_chunks = [b"0" * 1_000_000 for _ in range(7)]
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/assess",
+            content=iter(oversized_chunks),
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": "10",
+                "Transfer-Encoding": "chunked",
+            },
+        )
+        assert resp.status_code == 413
+        assert resp.json() == {"detail": "Request exceeds 6 MB."}
+        assert resp.headers["x-content-type-options"] == "nosniff"
+        assert resp.headers["x-frame-options"] == "DENY"
+        assert resp.headers["referrer-policy"] == "no-referrer"
+        assert resp.headers["cache-control"] == "no-store"
+
+
 def test_chunked_body_without_content_length_reaches_the_route(
     demo_case: dict[str, Any],
 ) -> None:

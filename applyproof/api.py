@@ -89,8 +89,8 @@ async def size_limit(
     if length and not _is_valid_content_length(length):
         logger.warning("Rejected request with invalid or oversized Content-Length: %r", length)
         return _request_too_large_response(path)
-    if length is None:
-        # Chunked bodies carry no length header, so cap them while they stream in.
+    if length is None or "transfer-encoding" in request.headers:
+        # Transfer-Encoding overrides Content-Length, so cap streamed bodies even if both headers appear.
         body = await _read_capped_body(request)
         if body is None:
             logger.warning("Rejected chunked request body over %d bytes.", MAX_REQUEST_BYTES)
