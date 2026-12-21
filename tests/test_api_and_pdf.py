@@ -115,6 +115,24 @@ def test_size_limit_middleware_rejects_oversized_or_invalid_content_length(
         assert resp.json() == {"detail": "Request exceeds 6 MB."}
 
 
+def test_size_limit_middleware_rejects_empty_content_length_header() -> None:
+    assert _is_valid_content_length("") is False
+    with TestClient(app) as client:
+        health = client.get("/api/health", headers={"content-length": ""})
+        assert health.status_code == 413
+        assert health.json() == {"detail": "Request exceeds 6 MB."}
+        assert health.headers["x-content-type-options"] == "nosniff"
+        assert health.headers["cache-control"] == "no-store"
+
+        oversized = client.post(
+            "/api/assess",
+            content=b"0" * 7_000_000,
+            headers={"content-length": "", "content-type": "application/json"},
+        )
+        assert oversized.status_code == 413
+        assert oversized.json() == {"detail": "Request exceeds 6 MB."}
+
+
 def test_api_malformed_json_and_audit_unverified_fact_errors(
     demo_case: dict[str, Any],
 ) -> None:

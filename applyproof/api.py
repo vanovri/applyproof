@@ -86,7 +86,7 @@ async def size_limit(
 ) -> Response:
     path = request.url.path
     length = request.headers.get("content-length")
-    if length and not _is_valid_content_length(length):
+    if length is not None and not _is_valid_content_length(length):
         logger.warning("Rejected request with invalid or oversized Content-Length: %r", length)
         return _request_too_large_response(path)
     if length is None or "transfer-encoding" in request.headers:
